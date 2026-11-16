@@ -40,11 +40,19 @@ export function createPasswordGate(hash){
    if(Date.now()<blockedUntil){res.setHeader('Retry-After',String(Math.ceil((blockedUntil-Date.now())/1000)));json(429,{error:'尝试次数过多，请 5 分钟后再试'});return true;}
    if(checking){res.setHeader('Retry-After','1');json(429,{error:'正在验证，请稍后重试'});return true;}
    if(req.headers['content-type']!=='application/json'){json(415,{error:'需要 JSON'});return true;}
-   checking=true;
+   const timeout=setTimeout(()=>req.destroy(),10000);timeout.unref();
+   let body;
    try{
     const chunks=[];let size=0;
     for await(const chunk of req.iterator({destroyOnReturn:false})){size+=chunk.length;if(size>8192){req.resume();json(413,{error:'请求过长'});return true;}chunks.push(chunk);}
-    let body;try{body=JSON.parse(Buffer.concat(chunks));}catch{json(400,{error:'无效请求'});return true;}
+    try{body=JSON.parse(Buffer.concat(chunks));}catch{json(400,{error:'无效请求'});return true;}
+   }catch{if(!res.destroyed)json(400,{error:'请求已中断'});return true;}
+   finally{clearTimeout(timeout);}
+   // Body uploads must not hold the verifier lock or bypass a newly imposed cooldown.
+   if(Date.now()<blockedUntil){res.setHeader('Retry-After',String(Math.ceil((blockedUntil-Date.now())/1000)));json(429,{error:'尝试次数过多，请 5 分钟后再试'});return true;}
+   if(checking){res.setHeader('Retry-After','1');json(429,{error:'正在验证，请稍后重试'});return true;}
+   checking=true;
+   try{
     if(!await verifyPassword(body?.password,hash)){failed++;if(failed>=5){blockedUntil=Date.now()+5*60*1000;failed=0;}json(401,{error:'密码不正确'});return true;}
     failed=0;blockedUntil=0;authenticated(req);const old=tokenOf(req);if(old)sessions.delete(digest(old));
     if(sessions.size>=128)sessions.delete(sessions.keys().next().value);

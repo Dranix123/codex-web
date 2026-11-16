@@ -1,6 +1,8 @@
 import net from 'node:net';
+import {SendReceipts} from './send-receipts.mjs';
 import {applyThreadStatusChange} from './thread-status.mjs';
-import {mkdir,rmdir} from 'node:fs/promises';
+import {mkdir,rmdir,access} from 'node:fs/promises';
+import {constants} from 'node:fs';
 import {join} from 'node:path';
 import {attachmentInput} from './local-files.mjs';
 import {randomUUID} from 'node:crypto';
@@ -9,6 +11,7 @@ import {createInterface} from 'node:readline';
 import {homedir} from 'node:os';
 export class DesktopIPC {
   snapshots=new Map(); snapshotReads=new Map();
+  answerReceipts=new SendReceipts();answerMessageIds=new Map();
   watchedThreads=new Set(); sidebarStates=new Map(); sidebarOwners=new Map(); readContext=null; sidebarWatchUntil=0;
   pending=new Map(); buffer=Buffer.alloc(0); clientId='initializing-client';
   async connect(){
@@ -60,7 +63,12 @@ export class DesktopIPC {
     this.snapshotReads.set(id,read);return read;
   }
   async questions(id){return pendingQuestions(await this.snapshot(id));}
-  async answer(id,requestId,answers){
+  answer(id,requestId,answers){
+    const key=JSON.stringify([id,requestId]);
+    if(!this.answerMessageIds.has(key)){this.answerMessageIds.set(key,randomUUID());if(this.answerMessageIds.size>200)this.answerMessageIds.delete(this.answerMessageIds.keys().next().value);}
+    return this.answerReceipts.send(key,id,()=>this.submitAnswer(id,requestId,answers,this.answerMessageIds.get(key)));
+  }
+  async submitAnswer(id,requestId,answers,clientMessageId){
     const questions=await this.questions(id),request=questions.find(q=>q.requestId===requestId);
     if(!request)throw Error('这个问题已回答或已失效，请刷新对话');
     if(!answers||typeof answers!=='object'||Array.isArray(answers))throw Error('无效答案');
@@ -75,7 +83,7 @@ export class DesktopIPC {
       const replies=request.questions.map(q=>({questionItemId:q.id,question:q.question,answer:response.answers[q.id].answers[0]}));
       const state=await this.snapshot(id);
       const text='<send_user_message_question_reply>\n'+JSON.stringify(replies)+'\n</send_user_message_question_reply>';
-      return this.request('thread-follower-start-turn',{conversationId:id,turnStart:{request:{threadId:id,...inheritedTurnSettings(state),input:[{type:'text',text,text_elements:[]}]},context:{inheritThreadSettings:true}}},2);
+      return this.request('thread-follower-start-turn',{conversationId:id,turnStart:{request:{threadId:id,clientUserMessageId:clientMessageId,...inheritedTurnSettings(state),input:[{type:'text',text,text_elements:[]}]},context:{inheritThreadSettings:true}}},2);
     }
     return this.request('thread-follower-submit-user-input',{conversationId:id,requestId,response},1);
   }
@@ -96,6 +104,8 @@ export class DesktopIPC {
   }
   async setModel(id,model,effort){return (await this.request('thread-follower-update-thread-settings',{conversationId:id,threadSettings:{model,effort}},2)).result;}
   async send(id,text,files=[],clientMessageId){
+    await Promise.all([...this.answerReceipts.pending.values()].filter(p=>p.threadId===id).map(p=>p.promise));
+    await this.snapshotReads.get(id)?.catch(()=>{});
     const state=await this.snapshot(id);if(pendingQuestions(state).some(q=>q.isBlocking))throw Error('请先在问题区域提交答案');
     const input=[...(text.trim()?[{type:'text',text,text_elements:[]}]:[]),...attachmentInput(files)];
     if(conversationActivity(state).turnId)return this.request('thread-follower-steer-turn',{conversationId:id,clientUserMessageId:clientMessageId,input,restoreMessage:{id:clientMessageId||randomUUID(),content:text,context:{workspaceRoots:state.cwd?[state.cwd]:[],collaborationMode:state.latestCollaborationMode},cwd:state.cwd}},1);
@@ -108,7 +118,11 @@ export class Reader {
     const env={...process.env};
     // Match macOS system proxy for the standalone read-only client.
     if(process.platform==='darwin'&&!env.HTTPS_PROXY){const p=execFileSync('scutil',['--proxy'],{encoding:'utf8'});const host=p.match(/HTTPSProxy : (\S+)/)?.[1],port=p.match(/HTTPSPort : (\d+)/)?.[1];if(/HTTPSEnable : 1/.test(p)&&host&&port)env.HTTPS_PROXY=env.HTTP_PROXY=`http://${host}:${port}`;}
-    this.process=spawn(process.env.CODEX_BIN||'codex',['app-server'],{env,stdio:['pipe','pipe','pipe']});
+    let binary=env.CODEX_BIN;
+    if(!binary&&process.platform==='darwin')for(const candidate of ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex','/Applications/ChatGPT.app/Contents/Resources/codex']){
+      try{await access(candidate,constants.X_OK);binary=candidate;break;}catch{}
+    }
+    this.process=spawn(binary||'codex',['app-server'],{env,stdio:['pipe','pipe','pipe']});
     this.process.stderr.on('data',()=>{});
     this.process.on('error',e=>this.fail(e));this.process.on('exit',()=>this.fail(Error('Codex 读取进程已退出')));
     createInterface({input:this.process.stdout}).on('line',line=>{let m;try{m=JSON.parse(line);}catch{return;}const p=this.pending.get(m.id);if(p){this.pending.delete(m.id);m.error?p.reject(Error(m.error.message)):p.resolve(m.result);}});

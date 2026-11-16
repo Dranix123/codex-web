@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id);
-const drafts=new Map(),attachmentDrafts=new Map(),expandedProcesses=new Map(),messageLoads=new Set(),threadIndicators=new Map(),pendingSends=new Map(),sendingThreads=new Set(),stoppingThreads=new Set(),threadRuns=new Map();
+const drafts=new Map(),attachmentDrafts=new Map(),expandedProcesses=new Map(),messageLoads=new Set(),threadIndicators=new Map(),pendingSends=new Map(),sendingThreads=new Set(),stoppingThreads=new Set(),threadRuns=new Map(),questionSubmissions=new Map(),answeringThreads=new Set();
 let projectCatalog=[],selectedAttachments=[],renderedMessagesKey='',editable=null,editing=null,currentGoal=null,workTurns=[],workClockOffset=0;
 let token='',allThreads=[],threadCursor=null,selected='',olderCursor=null,polling=false;
 async function api(path,body,attempt=0){
@@ -79,6 +79,7 @@ function syncDesktopConnection(syncError){
  }
 }
 function showQuestions(requests){
+ requests=requests.filter(r=>!questionSubmissions.get(JSON.stringify([selected,r.requestId]))?.confirmed);
  const form=$('questions');blockingQuestion=requests.some(r=>r.isBlocking);
  updateSendButton();$('text').disabled=blockingQuestion;
  $('text').placeholder=blockingQuestion?'请先回答上方的问题':'给这个对话发送消息…';
@@ -102,12 +103,20 @@ function showQuestions(requests){
    field.append(free);section.append(field);fields.push({q,radios,free});
   }
   const submit=document.createElement('button'),status=document.createElement('p');submit.type='button';submit.className='question-submit';submit.textContent='提交答案';status.className='question-status';status.setAttribute('role','status');section.append(submit,status);
+  const submissionKey=JSON.stringify([selected,request.requestId]);
+  submit.disabled=Boolean(questionSubmissions.get(submissionKey)?.pending);if(submit.disabled)status.textContent='提交中…';
   submit.onclick=async()=>{
+   if(questionSubmissions.get(submissionKey)?.pending||questionSubmissions.get(submissionKey)?.confirmed||answeringThreads.has(selected))return;
    const id=selected,answers={};
    for(const {q,radios,free}of fields){const answer=free.value.trim()||radios.find(r=>r.checked)?.value;if(!answer){status.textContent='请回答每个问题';free.focus();return;}answers[q.id]={answers:[answer]};}
-   submit.disabled=true;status.textContent='提交中…';
-   try{await api('/api/questions/answer',{id,requestId:request.requestId,answers});if(selected!==id)return;status.textContent='答案已提交，正在同步…';await messages();}
-   catch(e){if(selected===id){status.textContent=e.message;submit.disabled=false;}}
+   const submission={pending:true,confirmed:false};questionSubmissions.set(submissionKey,submission);
+   if(questionSubmissions.size>200)questionSubmissions.delete(questionSubmissions.keys().next().value);
+   answeringThreads.add(id);updateSendButton();submit.disabled=true;status.textContent='提交中…';
+   try{
+    await api('/api/questions/answer',{id,requestId:request.requestId,answers});submission.confirmed=true;
+    if(selected!==id)return;questionKey='';showQuestions(requests);await messages().catch(error);
+   }catch(e){if(selected===id){status.textContent=e.message;submit.disabled=false;}}
+   finally{submission.pending=false;answeringThreads.delete(id);if(selected===id)updateSendButton();}
   };
   form.append(section);
  }
@@ -175,7 +184,7 @@ function updateSendButton(){
  const run=threadRuns.get(selected),stopping=stoppingThreads.has(selected),busy=sendingThreads.has(selected)||pendingSends.get(selected)?.waiting;
  const stop=Boolean(run?.running)&&!$('text').value.trim()&&!selectedAttachments.length;
  $('send').textContent=busy?'':stop?'■':'↑';$('send').setAttribute('aria-label',busy?'正在发送':stop?'停止任务':run?.running?'插入消息':'发送消息');$('send').classList.toggle('is-stopping-control',!busy&&stop);$('send').classList.toggle('is-sending',Boolean(busy));
- $('send').disabled=!selected||stopping||Boolean(busy)||(stop?!run.turnId:blockingQuestion);
+ $('send').disabled=!selected||answeringThreads.has(selected)||stopping||Boolean(busy)||(stop?!run.turnId:blockingQuestion);
 }
 $('text').addEventListener('input',updateSendButton);
 function waitForSend(id,pending){
@@ -204,7 +213,7 @@ function confirmSend(id,clientMessageId){
  if($('notice').dataset.kind==='send'){$('notice').textContent='';delete $('notice').dataset.kind;}
 }
 $('composer').onsubmit=async e=>{
- e.preventDefault();if(sendingThreads.has(selected)||pendingSends.get(selected)?.waiting)return;if(threadRuns.get(selected)?.running&&!$('text').value.trim()&&!selectedAttachments.length){await stopSelectedTurn();return;}if(blockingQuestion)return;
+ e.preventDefault();if(answeringThreads.has(selected)||sendingThreads.has(selected)||pendingSends.get(selected)?.waiting)return;if(threadRuns.get(selected)?.running&&!$('text').value.trim()&&!selectedAttachments.length){await stopSelectedTurn();return;}if(blockingQuestion)return;
  const text=$('text').value,id=selected,files=selectedAttachments.map(f=>f.path),previous=pendingSends.get(id),clientMessageId=previous&&previous.kind!=='edit'&&previous.text===text&&JSON.stringify(previous.files)===JSON.stringify(files)?previous.clientMessageId:crypto.randomUUID();if(!text.trim()&&!files.length)return;
  const pending={text,files,clientMessageId};pendingSends.set(id,pending);sendingThreads.add(id);waitForSend(id,pending);
  try{await api('/api/send',{id,text,files,clientMessageId});confirmSend(id,clientMessageId);await messages().catch(error);}

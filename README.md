@@ -7,7 +7,7 @@ npm ci
 npm start
 ```
 
-打开 http://localhost:8787 。服务只监听 127.0.0.1；App 需要保持运行。可用 PORT 更改端口，CODEX_BIN 指定与桌面配套的 codex 可执行文件。Markdown 解析依赖通过 `npm ci` 安装，浏览器从服务器加载，不依赖 CDN。
+打开 http://localhost:8787 。服务只监听 127.0.0.1；App 需要保持运行。可用 PORT 更改端口，CODEX_BIN 指定与桌面配套的 codex 可执行文件。未指定时，macOS 优先使用 ChatGPT.app 内置的 codex，找不到时再从 PATH 查找。Markdown 解析依赖通过 `npm ci` 安装，浏览器从服务器加载，不依赖 CDN。
 
 新建对话：列表顶部点「新建对话」，可选择已有项目或「无项目」，并选择可选模型。无项目对话不绑定项目，使用服务器 `~/Documents/Codex/日期-随机ID` 下的独立工作目录。空白对话通过官方 thread/start 和 thread/name/set 持久化，释放后由桌面加载。网页把新建对话 ID 保存在 `.local/threads.json`，用于补充尚未发送首条消息的列表。选择对话时网页会自动通过桌面深链接载入，并最多尝试三次读取连接状态；普通轮询不会重复打开桌面。连接失败时可点「在桌面打开」重试。
 

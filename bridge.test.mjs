@@ -127,3 +127,30 @@ test('旧对话继承历史 effort，新设置优先且发送沿用同一 collab
  state.latestThreadSettings={effort:'medium'};assert.equal(inheritedTurnSettings(state).effort,'medium');
  state.latestThreadSettings.effort=null;assert.equal(inheritedModelSettings({},state).reasoningEffort,null);
 });
+
+test('同一问题并发提交及确认后重试只回答一次',async()=>{
+ const b=new DesktopIPC();let release,started;const ready=new Promise(r=>started=r);let calls=0;
+ b.questions=async()=>[{requestId:'q',questions:[{id:'choice'}]}];
+ b.request=async()=>{calls++;started();await new Promise(r=>release=r);};
+ const a=b.answer('thread','q',{choice:{answers:['A']}}),retry=b.answer('thread','q',{choice:{answers:['A']}});
+ await ready;assert.equal(calls,1);release();await Promise.all([a,retry]);await b.answer('thread','q',{choice:{answers:['A']}});assert.equal(calls,1);
+});
+test('异步答案重试保留原生消息标识，不复用后续指令内容',async()=>{
+ const b=new DesktopIPC(),calls=[];b.questions=async()=>[{requestId:'q',kind:'async',questions:[{id:'choice',question:'选择'}]}];b.snapshot=async()=>({});
+ b.request=async(method,params)=>{calls.push(params);if(calls.length===1)throw Error('超时');};
+ await assert.rejects(b.answer('thread','q',{choice:{answers:['A']}}));await b.answer('thread','q',{choice:{answers:['A']}});
+ assert.equal(calls[0].turnStart.request.clientUserMessageId,calls[1].turnStart.request.clientUserMessageId);
+ assert.match(calls[0].turnStart.request.clientUserMessageId,/^[a-f0-9-]{36}$/);
+});
+test('回答完成前插入指令会等待，并排空旧快照后使用新轮次和独立文本',async()=>{
+ const b=new DesktopIPC(),calls=[];let release,started;const ready=new Promise(r=>started=r);
+ b.questions=async()=>[{requestId:'q',questions:[{id:'choice'}]}];
+ b.snapshot=async()=>({turns:[{turnId:'new-turn',status:'inProgress'}]});
+ b.request=async(method,params)=>{calls.push({method,params});if(method==='thread-follower-submit-user-input'){started();await new Promise(r=>release=r);}};
+ const answer=b.answer('thread','q',{choice:{answers:['A']}});await ready;
+ let staleDone;b.snapshotReads.set('thread',new Promise(r=>staleDone=r));
+ const send=b.send('thread','独立的新指令',[],'new-client');await new Promise(setImmediate);assert.equal(calls.length,1);
+ release();await answer;await new Promise(setImmediate);assert.equal(calls.length,1);
+ b.snapshotReads.delete('thread');staleDone({turns:[{turnId:'old-turn',status:'completed'}]});await send;
+ assert.equal(calls.length,2);assert.equal(calls[1].method,'thread-follower-steer-turn');assert.equal(calls[1].params.input[0].text,'独立的新指令');assert.equal(calls[1].params.clientUserMessageId,'new-client');
+});
