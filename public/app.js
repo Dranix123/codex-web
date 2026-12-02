@@ -11,9 +11,9 @@ async function api(path,body,attempt=0){
   throw Object.assign(Error(message),{status:r.status,uncertain:r.ok||r.status>=500});
  }
  let x;try{x=await r.json();}catch{if(!body&&attempt===0){await new Promise(resolve=>setTimeout(resolve,350));return api(path,undefined,1);}throw Object.assign(Error('接口响应内容不完整（HTTP '+r.status+'），请稍后重试'),{uncertain:true});}
- if(!r.ok){if(x.error?.includes('no-client-found'))throw Object.assign(Error('桌面对话尚未连接，请在桌面打开后重试'),{kind:'connection'});throw Object.assign(Error(x.error||'请求失败（HTTP '+r.status+'）'),{status:r.status,uncertain:/超时|结果.*未知|outcome.unknown/i.test(x.error||'')});}return x;
+ if(!r.ok){if(x.error?.includes('no-client-found'))throw Object.assign(Error('桌面对话尚未连接，请刷新连接'),{kind:'connection'});throw Object.assign(Error(x.error||'请求失败（HTTP '+r.status+'）'),{status:r.status,uncertain:/超时|结果.*未知|outcome.unknown/i.test(x.error||'')});}return x;
 }
-function error(e){if(e.kind==='history'&&pendingSends.get(selected)?.waiting)return;if(e.kind)$('notice').dataset.kind=e.kind;else delete $('notice').dataset.kind;$('notice').textContent=e.message;$('notice').className='error';}
+function error(e){if(e.kind==='history'&&pendingSends.get(selected)?.waiting)return;if(e.kind==='history'&&selected&&!desktopConnected)$('refreshConnection').hidden=false;if(e.kind)$('notice').dataset.kind=e.kind;else delete $('notice').dataset.kind;$('notice').textContent=e.message;$('notice').className='error';}
 function renderThreads(){const project=$('project').value,q=$('search').value.toLowerCase();$('threads').replaceChildren();for(const t of allThreads.filter(t=>(!project||t.projectId===project)&&t.title.toLowerCase().includes(q))){const b=document.createElement('button'),title=document.createElement('span');title.className='thread-title';title.textContent=t.title.slice(0,70);const indicator=document.createElement('span');indicator.className='thread-indicator';indicator.setAttribute('role','img');indicator.hidden=true;b.dataset.threadId=t.id;b.append(title,indicator);b.className=t.id===selected?'active':'';b.setAttribute('aria-current',t.id===selected?'true':'false');b.onclick=()=>select(t);$('threads').append(b);}if(!$('threads').childElementCount){const p=document.createElement('p');p.className='no-threads';p.textContent='没有匹配的对话';$('threads').append(p);}updateThreadIndicators();}
 async function threads(append=false){const r=await api('/api/threads'+(append&&threadCursor?'?cursor='+encodeURIComponent(threadCursor):''));allThreads=append?[...allThreads,...r.data]:r.data;threadCursor=r.nextCursor;$('moreThreads').hidden=!threadCursor;renderThreads();refreshThreadIndicators();}
 function updateThreadIndicators(){
@@ -57,25 +57,78 @@ function renderMessages(messages,prepend=false){
   details.append(summary,...group.map(messageNode));nodes.push(details);
  }
  for(const work of workTurns)if(work.status==='working')addWork(work.turnId);
+ if(editing?.id===selected&&editor.parentElement===$('editMessageDock'))nodes.push(editor);
  if(!nodes.length){const empty=document.createElement('div');empty.className='empty';empty.textContent='开始一段新对话';nodes.push(empty);}
  if(prepend){box.prepend(...nodes);box.scrollTop=box.scrollHeight-height;}else{box.replaceChildren(...nodes);if(nearBottom)box.scrollTop=box.scrollHeight;}
  updateWorkTime();
 }
-async function messages(older=false){const id=selected;if(!id||messageLoads.has(id))return;messageLoads.add(id);try{const r=await api('/api/messages?id='+encodeURIComponent(id)+(older&&olderCursor?'&cursor='+encodeURIComponent(olderCursor):''));if(selected!==id)return;if(older){hasOlderLoaded=true;history=[...r.messages,...history];}else {const ids=new Set(r.messages.map(m=>m.id));const first=history.findIndex(m=>ids.has(m.id));history=hasOlderLoaded&&first>=0?[...history.slice(0,first),...r.messages]:r.messages;}if(older||!hasOlderLoaded)olderCursor=r.nextCursor;$('older').hidden=!olderCursor;editable=r.editable??null;if(Object.hasOwn(r,'goal'))showGoal(r.goal);if(r.work){workTurns=r.work.turns;workClockOffset=r.work.observedAtMs-Date.now();}renderMessages(history);if(r.activity)threadRuns.set(id,r.activity);const pending=pendingSends.get(id);if(pending&&(r.sentClientIds?.includes(pending.clientMessageId)||history.some(m=>m.role==='user'&&m.clientId===pending.clientMessageId)))confirmSend(id,pending.clientMessageId);if($('notice').dataset.kind==='history'){$('notice').textContent='';delete $('notice').dataset.kind;}if(r.activity&&!r.activity.running&&$('notice').dataset.kind==='stop'){$('notice').textContent='';delete $('notice').dataset.kind;}showQuestions(r.questions||[]);syncDesktopConnection(r.questionError);}catch(e){if(selected===id)throw Object.assign(e,{kind:'history'});}finally{messageLoads.delete(id);}}
-let questionKey='',blockingQuestion=false,desktopConnected=false,desktopConnectionAttempt=null;
-function syncDesktopConnection(syncError){
- const connected=!syncError,wasConnected=desktopConnected;desktopConnected=connected;
- const notice=$('notice');
- if(!connected){
-  if(!notice.textContent||notice.dataset.kind==='connection'){
-   notice.dataset.kind='connection';notice.className='';notice.textContent=desktopConnectionAttempt?'正在连接桌面对话…':'桌面对话尚未连接，可点「在桌面打开」重试';
+async function messages(older=false){
+ const id=selected;
+ if(!id||messageLoads.has(id))return;
+ messageLoads.add(id);
+ try{
+  const r=await api('/api/messages?id='+encodeURIComponent(id)+(older&&olderCursor?'&cursor='+encodeURIComponent(olderCursor):''));
+  if(selected!==id)return;
+  if(older){hasOlderLoaded=true;history=[...r.messages,...history];}
+  else {
+   const ids=new Set(r.messages.map(m=>m.id)),first=history.findIndex(m=>ids.has(m.id));
+   history=hasOlderLoaded&&first>=0?[...history.slice(0,first),...r.messages]:r.messages;
   }
-  $('model').disabled=true;$('effort').disabled=true;return;
+  if(older||!hasOlderLoaded)olderCursor=r.nextCursor;
+  $('older').hidden=!olderCursor;
+  editable=r.editable??null;
+  if(Object.hasOwn(r,'goal'))showGoal(r.goal);
+  if(r.work){workTurns=r.work.turns;workClockOffset=r.work.observedAtMs-Date.now();}
+  renderMessages(history);
+  if(r.activity)threadRuns.set(id,r.activity);
+  const pending=pendingSends.get(id);
+  if(pending&&(r.sentClientIds?.includes(pending.clientMessageId)||history.some(m=>m.role==='user'&&m.clientId===pending.clientMessageId)))confirmSend(id,pending.clientMessageId);
+  const notice=$('notice');
+  if(notice.dataset.kind==='history'||r.activity&&!r.activity.running&&notice.dataset.kind==='stop'){
+   notice.textContent='';delete notice.dataset.kind;
+  }
+  syncDesktopConnection(r.desktopStatus||(r.questionError?'syncing':'connected'));
+  if(desktopConnected)showQuestions(r.questions||[]);
+ }catch(e){if(selected===id)throw Object.assign(e,{kind:'history'});}
+ finally{messageLoads.delete(id);}
+}
+let questionKey='',blockingQuestion=false,desktopConnected=false;
+const loadingModels=new Set();
+function syncDesktopConnection(status){
+ desktopConnected=status==='connected';
+ const notice=$('notice');
+ $('questions').inert=!desktopConnected;
+ if(!desktopConnected){
+  if(!notice.textContent||notice.dataset.kind==='connection'){
+   notice.dataset.kind='connection';notice.className='';
+   notice.textContent={
+    unavailable:'桌面服务暂时不可用，仍可查看历史。',
+    notShared:'桌面 App 尚未使用共享连接，当前可查看历史。',
+    unloaded:'桌面对话尚未连接。',
+    syncing:'正在重新同步桌面对话…'
+   }[status];
+  }
+  $('refreshConnection').hidden=false;
+  $('text').disabled=false;
+  $('model').disabled=true;
+  $('effort').disabled=true;
+  updateSendButton();
+  return;
  }
+
+ $('refreshConnection').hidden=true;
  if(notice.dataset.kind==='connection'){notice.textContent='';delete notice.dataset.kind;}
- if(!wasConnected){
+ if($('model').disabled&&!loadingModels.has(selected)){
   const id=selected;
-  (async()=>{await modelsReady;if(selected!==id)return;const settings=await api('/api/model?id='+encodeURIComponent(id));if(selected!==id||!desktopConnected)return;showModelSettings(settings);$('model').disabled=false;if(notice.dataset.kind==='model'){notice.textContent='';delete notice.dataset.kind;}})().catch(e=>{if(selected===id){desktopConnected=false;error(Object.assign(e,{kind:'model'}));}});
+  loadingModels.add(id);
+  (async()=>{
+   await modelsReady;
+   if(selected!==id||!desktopConnected)return;
+   const settings=await api('/api/model?id='+encodeURIComponent(id));
+   if(selected!==id||!desktopConnected)return;
+   showModelSettings(settings);
+   $('model').disabled=false;
+  })().catch(()=>{}).finally(()=>loadingModels.delete(id));
  }
 }
 function showQuestions(requests){
@@ -126,27 +179,18 @@ $('questions').onsubmit=e=>{e.preventDefault();$('questions').querySelector('.qu
 let history=[],hasOlderLoaded=false;
 async function select(t){
  if(editing)closeMessageEditor();
- const attempt={id:t.id};desktopConnectionAttempt=attempt;
+
  document.body.dataset.view='chat';$('messages').replaceChildren();renderedMessagesKey='';
  if(selected){drafts.set(selected,$('text').value);attachmentDrafts.set(selected,[...selectedAttachments]);}
  selected=t.id;editable=null;workTurns=[];workClockOffset=0;showGoal(null);$('sendStatus').textContent=pendingSends.has(selected)?'正在核对发送结果…':'';desktopConnected=false;questionKey='';$('questions').hidden=true;$('questions').replaceChildren();
  selectedAttachments=[...(attachmentDrafts.get(selected)||[])];renderAttachments();$('attach').disabled=false;$('downloadFiles').disabled=false;
  hasOlderLoaded=false;$('text').value=drafts.get(selected)||'';history=[];blockingQuestion=true;
- $('title').textContent=t.title;$('open').disabled=false;$('text').disabled=true;$('send').disabled=true;$('model').disabled=true;$('effort').disabled=true;
+ $('title').textContent=t.title;$('refreshConnection').hidden=true;$('text').disabled=true;$('send').disabled=true;$('model').disabled=true;$('effort').disabled=true;
  $('notice').className='';$('notice').dataset.kind='connection';$('notice').textContent='正在连接桌面对话…';renderThreads();
  try{
-  let openError;try{await api('/api/open',{id:t.id});}catch(e){openError=e;}
-  for(let retry=0;retry<3;retry++){
-   if(desktopConnectionAttempt!==attempt)return;
-   await messages();
-   if(desktopConnectionAttempt!==attempt)return;
-   if(desktopConnected)break;
-   if(retry<2)await new Promise(resolve=>setTimeout(resolve,600));
-  }
-  if(!desktopConnected&&openError)error(Object.assign(openError,{kind:'connection'}));
+  await messages();
   if(selected===t.id)$('messages').scrollTop=$('messages').scrollHeight;
- }catch(e){if(desktopConnectionAttempt===attempt)error(e);}
- finally{if(desktopConnectionAttempt===attempt){desktopConnectionAttempt=null;if(!desktopConnected&&$('notice').dataset.kind==='connection'&&!$('notice').classList.contains('error'))$('notice').textContent='自动连接未成功，可点「在桌面打开」重试';}}
+ }catch(e){if(selected===t.id)error(e);}
 }
 let limitsPending=null,limitsUpdatedAt=0,limitsRetryTimer=null;
 function limits(){
@@ -179,12 +223,19 @@ $('quota').addEventListener('toggle',e=>{if(e.newState==='open'&&Date.now()-limi
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-limitsUpdatedAt>60000)limits();});
 
 $('project').onchange=renderThreads;$('search').oninput=renderThreads;$('moreThreads').onclick=()=>threads(true).catch(error);$('older').onclick=()=>messages(true).catch(error);$('refreshLimits').onclick=limits;
-$('open').onclick=()=>{const thread=allThreads.find(t=>t.id===selected);if(thread)select(thread);};
+$('refreshConnection').onclick=async()=>{
+ const id=selected,button=$('refreshConnection');
+ if(!id||messageLoads.has(id))return;
+ button.disabled=true;
+ try{await messages();}
+ catch(e){if(selected===id)error(e);}
+ finally{button.disabled=false;}
+};
 function updateSendButton(){
  const run=threadRuns.get(selected),stopping=stoppingThreads.has(selected),busy=sendingThreads.has(selected)||pendingSends.get(selected)?.waiting;
  const stop=Boolean(run?.running)&&!$('text').value.trim()&&!selectedAttachments.length;
  $('send').textContent=busy?'':stop?'■':'↑';$('send').setAttribute('aria-label',busy?'正在发送':stop?'停止任务':run?.running?'插入消息':'发送消息');$('send').classList.toggle('is-stopping-control',!busy&&stop);$('send').classList.toggle('is-sending',Boolean(busy));
- $('send').disabled=!selected||answeringThreads.has(selected)||stopping||Boolean(busy)||(stop?!run.turnId:blockingQuestion);
+ $('send').disabled=!selected||!desktopConnected||answeringThreads.has(selected)||stopping||Boolean(busy)||(stop?!run.turnId:blockingQuestion);
 }
 $('text').addEventListener('input',updateSendButton);
 function waitForSend(id,pending){
@@ -213,7 +264,7 @@ function confirmSend(id,clientMessageId){
  if($('notice').dataset.kind==='send'){$('notice').textContent='';delete $('notice').dataset.kind;}
 }
 $('composer').onsubmit=async e=>{
- e.preventDefault();if(answeringThreads.has(selected)||sendingThreads.has(selected)||pendingSends.get(selected)?.waiting)return;if(threadRuns.get(selected)?.running&&!$('text').value.trim()&&!selectedAttachments.length){await stopSelectedTurn();return;}if(blockingQuestion)return;
+ e.preventDefault();if(!desktopConnected||answeringThreads.has(selected)||sendingThreads.has(selected)||pendingSends.get(selected)?.waiting)return;if(threadRuns.get(selected)?.running&&!$('text').value.trim()&&!selectedAttachments.length){await stopSelectedTurn();return;}if(blockingQuestion)return;
  const text=$('text').value,id=selected,files=selectedAttachments.map(f=>f.path),previous=pendingSends.get(id),clientMessageId=previous&&previous.kind!=='edit'&&previous.text===text&&JSON.stringify(previous.files)===JSON.stringify(files)?previous.clientMessageId:crypto.randomUUID();if(!text.trim()&&!files.length)return;
  const pending={text,files,clientMessageId};pendingSends.set(id,pending);sendingThreads.add(id);waitForSend(id,pending);
  try{await api('/api/send',{id,text,files,clientMessageId});confirmSend(id,clientMessageId);await messages().catch(error);}
@@ -262,7 +313,7 @@ function updateGoalTime(){
  $('goalTime').textContent=(seconds>=3600?Math.floor(seconds/3600)+' 小时 ':'')+Math.floor(seconds%3600/60)+' 分 '+seconds%60+' 秒';
 }
 setInterval(updateGoalTime,1000);
-async function init(){const r=await api('/api/bootstrap');token=r.token;$('connection').textContent=r.ipcError?'桌面 IPC 不可用':'服务器已连接';$('notice').textContent='';for(const p of r.projects)addProject(p);await threads();limits();}
+async function init(){const r=await api('/api/bootstrap');token=r.token;$('connection').textContent='服务器已连接';$('notice').textContent='';for(const p of r.projects)addProject(p);await threads();limits();}
 init().catch(error);
 let modelCatalog=[];
 const effortLabels={none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最大',ultra:'Ultra'};

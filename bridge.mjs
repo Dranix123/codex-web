@@ -14,15 +14,72 @@ export class DesktopIPC {
   answerReceipts=new SendReceipts();answerMessageIds=new Map();
   watchedThreads=new Set(); sidebarStates=new Map(); sidebarOwners=new Map(); readContext=null; sidebarWatchUntil=0;
   pending=new Map(); buffer=Buffer.alloc(0); clientId='initializing-client';
-  async connect(){
-    this.socket=net.createConnection(`${homedir()}/.codex/ipc/ipc.sock`);
-    this.socket.on('data',b=>{this.buffer=Buffer.concat([this.buffer,b]);while(this.buffer.length>=4){const n=this.buffer.readUInt32LE();if(n>268435456){this.socket.destroy();return;}if(this.buffer.length<n+4)break;const m=JSON.parse(this.buffer.subarray(4,n+4));this.buffer=this.buffer.subarray(n+4);this.receive(m);}});
-    this.socket.on('error',()=>{});
-    this.socket.on('close',()=>{for(const p of this.pending.values())p.reject(Error('桌面 IPC 已断开，请重启网页服务'));this.pending.clear();this.sidebarStates.clear();this.sidebarOwners.clear();this.watchedThreads.clear();});
-    await new Promise((resolve,reject)=>{this.socket.once('connect',resolve);this.socket.once('error',reject);});
-    const r=await this.request('initialize',{clientType:'codexweb'});this.clientId=r.result.clientId;
+  connected=false; connecting=null; retryConnectionAt=0;
+  constructor(socketPath=join(process.env.CODEX_HOME||join(homedir(),'.codex'),'ipc','ipc.sock')){
+    this.socketPath=socketPath;
   }
-  write(m){const b=Buffer.from(JSON.stringify(m)),h=Buffer.alloc(4);h.writeUInt32LE(b.length);this.socket.write(Buffer.concat([h,b]));}
+  connect(){
+    if(this.connected&&!this.socket?.destroyed)return Promise.resolve();
+    if(this.connecting)return this.connecting;
+    const unavailable=()=>Object.assign(Error('桌面控制通道不可用'),{code:'DESKTOP_UNAVAILABLE'});
+    if(Date.now()<this.retryConnectionAt)return Promise.reject(unavailable());
+    this.connecting=this.openConnection().catch(()=>{
+      this.retryConnectionAt=Date.now()+3000;
+      throw unavailable();
+    }).finally(()=>{this.connecting=null;});
+    return this.connecting;
+  }
+  async openConnection(){
+    this.buffer=Buffer.alloc(0);
+    this.clientId='initializing-client';
+    const socket=this.socket=net.createConnection(this.socketPath);
+    socket.on('data',chunk=>{
+      this.buffer=Buffer.concat([this.buffer,chunk]);
+      while(this.buffer.length>=4){
+        const size=this.buffer.readUInt32LE();
+        if(size>268435456){socket.destroy();return;}
+        if(this.buffer.length<size+4)return;
+        const frame=this.buffer.subarray(4,size+4);
+        this.buffer=this.buffer.subarray(size+4);
+        let message;
+        try{message=JSON.parse(frame);}catch{socket.destroy();return;}
+        this.receive(message);
+      }
+    });
+    socket.on('error',()=>{});
+    socket.on('close',()=>{
+      if(this.socket!==socket)return;
+      this.connected=false;
+      const error=Object.assign(Error('桌面连接已断开，请核对发送结果'),{code:'DESKTOP_UNAVAILABLE'});
+      for(const request of this.pending.values())request.reject(error);
+      this.pending.clear();
+      for(const snapshot of this.snapshots.values())snapshot.reject(error);
+      this.snapshots.clear();
+      this.sidebarStates.clear();
+      this.sidebarOwners.clear();
+      this.watchedThreads.clear();
+      this.readContext=null;
+    });
+    const timer=setTimeout(()=>socket.destroy(Error('桌面连接超时')),2000);
+    try{
+      await new Promise((resolve,reject)=>{
+        socket.once('connect',resolve);
+        socket.once('error',reject);
+      });
+      const response=await this.requestOnSocket('initialize',{clientType:'codexweb'},0,2000);
+      if(socket.destroyed||!response.result?.clientId)throw Error('桌面连接未初始化');
+      this.clientId=response.result.clientId;
+      this.connected=true;
+    }catch(error){
+      socket.destroy();
+      throw error;
+    }finally{clearTimeout(timer);}
+  }
+  write(message){
+    const body=Buffer.from(JSON.stringify(message)),header=Buffer.alloc(4);
+    header.writeUInt32LE(body.length);
+    this.socket.write(Buffer.concat([header,body]));
+  }
   receive(m){
     if(m.type==='broadcast'&&m.method==='client-status-changed'&&m.params?.status==='disconnected'){
       for(const [id,owner]of this.sidebarOwners)if(owner===m.params.clientId){this.sidebarStates.delete(id);this.sidebarOwners.delete(id);}
@@ -33,16 +90,37 @@ export class DesktopIPC {
         if(m.params.context)this.readContext=m.params.context;
         const current=this.sidebarStates.get(id)||{};this.sidebarStates.set(id,{...current,hasUnreadTurn:m.params.hasUnreadTurn});
       }
-      if(m.method==='thread-stream-following-status-requested'&&this.watchedThreads.has(id))this.following(id,true);
+      if(m.method==='thread-stream-following-status-requested'&&(this.watchedThreads.has(id)||this.snapshots.has(id)))this.following(id,true);
       if(m.method==='thread-stream-state-changed'&&m.version===11&&this.watchedThreads.has(id)){
         const change=m.params.change,state=change.type==='snapshot'||this.sidebarOwners.get(id)===m.sourceClientId?applyThreadStatusChange(this.sidebarStates.get(id),change):null;
         if(state){this.sidebarStates.set(id,state);this.sidebarOwners.set(id,m.sourceClientId);}else this.following(id,true);
       }
     }
-    if(m.type==='broadcast'&&m.method==='thread-stream-state-changed'&&m.params?.hostId==='local'&&m.params.change?.type==='snapshot')this.snapshots.get(m.params.conversationId)?.(m.params.change.conversationState);if(m.type==='client-discovery-request')this.write({type:'client-discovery-response',requestId:m.requestId,response:{canHandle:false}});if(m.type==='response'){const p=this.pending.get(m.requestId);if(p){this.pending.delete(m.requestId);m.resultType==='success'?p.resolve(m):p.reject(Error(m.error));}}}
-  request(method,params,version=0){return new Promise((resolve,reject)=>{const requestId=randomUUID(),timer=setTimeout(()=>{this.pending.delete(requestId);reject(Error('桌面请求超时，发送结果可能未知；请查看历史后再重试'));},20000);this.pending.set(requestId,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});this.write({type:'request',requestId,sourceClientId:this.clientId,method,params,version,timeoutMs:18000});});}
-  async owner(id){return this.request('thread-owner-discovery',{hostId:'local',conversationId:id},1);}
-  following(id,following){this.write({type:'broadcast',method:'thread-stream-following-changed',sourceClientId:this.clientId,version:1,params:{conversationId:id,hostId:'local',following}});}
+    if(m.type==='broadcast'&&m.method==='thread-stream-state-changed'&&m.params?.hostId==='local'&&m.params.change?.type==='snapshot')this.snapshots.get(m.params.conversationId)?.resolve(m.params.change.conversationState);if(m.type==='client-discovery-request')this.write({type:'client-discovery-response',requestId:m.requestId,response:{canHandle:false}});if(m.type==='response'){const p=this.pending.get(m.requestId);if(p){this.pending.delete(m.requestId);m.resultType==='success'?p.resolve(m):p.reject(Error(m.error));}}}
+  async request(method,params,version=0,timeoutMs=20000){
+    await this.connect();
+    return this.requestOnSocket(method,params,version,timeoutMs);
+  }
+  requestOnSocket(method,params,version,timeoutMs){
+    if(this.socket?.destroyed)return Promise.reject(Object.assign(Error('桌面控制通道不可用'),{code:'DESKTOP_UNAVAILABLE'}));
+    return new Promise((resolve,reject)=>{
+      const requestId=randomUUID();
+      const timer=setTimeout(()=>{
+        this.pending.delete(requestId);
+        reject(Error('桌面请求超时，发送结果可能未知；请查看历史后再重试'));
+      },timeoutMs);
+      this.pending.set(requestId,{
+        resolve:value=>{clearTimeout(timer);resolve(value);},
+        reject:error=>{clearTimeout(timer);reject(error);}
+      });
+      this.write({type:'request',requestId,sourceClientId:this.clientId,method,params,version,timeoutMs:timeoutMs-200});
+    });
+  }
+  async owner(id){return this.request('thread-owner-discovery',{hostId:'local',conversationId:id},1,2500);}
+  following(id,following){
+    if(this.socket?.destroyed)return;
+    this.write({type:'broadcast',method:'thread-stream-following-changed',sourceClientId:this.clientId,version:1,params:{conversationId:id,hostId:'local',following}});
+  }
   watchThreads(ids){
     this.sidebarWatchUntil=Date.now()+30000;
     const next=new Set(ids);
@@ -56,7 +134,10 @@ export class DesktopIPC {
       await this.owner(id);
       try{return await new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>reject(Error('桌面问题状态同步超时')),5000);
-        this.snapshots.set(id,state=>{clearTimeout(timer);resolve(state);});
+        this.snapshots.set(id,{
+          resolve:state=>{clearTimeout(timer);resolve(state);},
+          reject:error=>{clearTimeout(timer);reject(error);}
+        });
         this.following(id,true);
       });}finally{this.snapshots.delete(id);if(!this.watchedThreads.has(id))this.following(id,false);}
     })().finally(()=>this.snapshotReads.delete(id));
@@ -81,12 +162,19 @@ export class DesktopIPC {
     if(request.kind==='async'){
       if(questions.some(q=>q.isBlocking))throw Error('请先回答当前的必答问题');
       const replies=request.questions.map(q=>({questionItemId:q.id,question:q.question,answer:response.answers[q.id].answers[0]}));
-      const state=await this.snapshot(id);
       const text='<send_user_message_question_reply>\n'+JSON.stringify(replies)+'\n</send_user_message_question_reply>';
-      return this.request('thread-follower-start-turn',{conversationId:id,turnStart:{request:{threadId:id,clientUserMessageId:clientMessageId,...inheritedTurnSettings(state),input:[{type:'text',text,text_elements:[]}]},context:{inheritThreadSettings:true}}},2);
+      return this.submitAsyncAnswer(id,text,clientMessageId);
     }
+    return this.submitBlockingAnswer(id,requestId,response);
+  }
+  async submitAsyncAnswer(id,text,clientMessageId){
+    const state=await this.snapshot(id);
+    return this.request('thread-follower-start-turn',{conversationId:id,turnStart:{request:{threadId:id,clientUserMessageId:clientMessageId,...inheritedTurnSettings(state),input:[{type:'text',text,text_elements:[]}]},context:{inheritThreadSettings:true}}},2);
+  }
+  submitBlockingAnswer(id,requestId,response){
     return this.request('thread-follower-submit-user-input',{conversationId:id,requestId,response},1);
   }
+  close(){this.socket?.destroy();}
   async stop(id,expectedTurnId){
     const activity=conversationActivity(await this.snapshot(id));
     if(!activity.turnId||activity.turnId!==expectedTurnId)return {stopped:false};
@@ -112,12 +200,27 @@ export class DesktopIPC {
     return this.request('thread-follower-start-turn',{conversationId:id,turnStart:{request:{threadId:id,...inheritedTurnSettings(state),...clientMessageId?{clientUserMessageId:clientMessageId}:{},input},context:{inheritThreadSettings:true}}},2);
   }
 }
+export function codexProcessEnvironment(){
+  const env={...process.env};
+  if(process.platform!=='darwin'||env.HTTPS_PROXY||env.https_proxy||env.ALL_PROXY||env.all_proxy)return env;
+  try{
+    const proxy=execFileSync('/usr/sbin/scutil',['--proxy'],{encoding:'utf8'});
+    const host=proxy.match(/HTTPSProxy\s*:\s*(\S+)/)?.[1];
+    const port=proxy.match(/HTTPSPort\s*:\s*(\d+)/)?.[1];
+    if(/HTTPSEnable\s*:\s*1\b/.test(proxy)&&host&&port){
+      env.HTTPS_PROXY='http://'+host+':'+port;
+      env.HTTP_PROXY??=env.http_proxy??env.HTTPS_PROXY;
+      env.NO_PROXY=[env.NO_PROXY||env.no_proxy,'localhost','127.0.0.1','::1'].filter(Boolean).join(',');
+    }
+  }catch{}
+  return env;
+}
+
 export class Reader {
   pending=new Map(); sequence=0;
+  constructor(requestTransport){if(requestTransport)this.request=requestTransport;}
   async connect(){
-    const env={...process.env};
-    // Match macOS system proxy for the standalone read-only client.
-    if(process.platform==='darwin'&&!env.HTTPS_PROXY){const p=execFileSync('scutil',['--proxy'],{encoding:'utf8'});const host=p.match(/HTTPSProxy : (\S+)/)?.[1],port=p.match(/HTTPSPort : (\d+)/)?.[1];if(/HTTPSEnable : 1/.test(p)&&host&&port)env.HTTPS_PROXY=env.HTTP_PROXY=`http://${host}:${port}`;}
+    const env=codexProcessEnvironment();
     let binary=env.CODEX_BIN;
     if(!binary&&process.platform==='darwin')for(const candidate of ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex','/Applications/ChatGPT.app/Contents/Resources/codex']){
       try{await access(candidate,constants.X_OK);binary=candidate;break;}catch{}
@@ -133,14 +236,14 @@ export class Reader {
   rpc(method,params={}){if(!['initialize','project/list','thread/list','thread/read','thread/items/list','thread/goal/get','account/rateLimits/read','model/list'].includes(method))throw Error('只读客户端禁止此方法');return this.request(method,params);}
   async listProjects(){const data=[];let cursor;do{const page=await this.rpc('project/list',{limit:100,cursor});data.push(...page.data);cursor=page.nextCursor;}while(cursor);return {data};}
   async createProject(name,path,idempotencyKey){return (await this.request('project/create',{name,roots:[{path}],idempotencyKey})).project;}
-  async createThread(project,model,effort){
+  async createThread(project,model,effort,{keepLoaded=false}={}){
     const cwd=project?project.roots[0].path:join(homedir(),'Documents','Codex',new Date().toISOString().slice(0,10)+'-'+randomUUID());
     if(!project)await mkdir(cwd,{recursive:true});
     let thread;
     try{({thread}=await this.request('thread/start',{projectId:project?.id??null,cwd,ephemeral:false,...model?{model}:{},...effort?{config:{model_reasoning_effort:effort}}:{}}));}
     catch(e){if(!project)await rmdir(cwd).catch(()=>{});throw e;}
     await this.request('thread/name/set',{threadId:thread.id,name:'新对话'});
-    await this.request('thread/unsubscribe',{threadId:thread.id});
+    if(!keepLoaded)await this.request('thread/unsubscribe',{threadId:thread.id});
     return {...thread,name:'新对话'};
   }
   request(method,params){return new Promise((resolve,reject)=>{const id=++this.sequence,timer=setTimeout(()=>{this.pending.delete(id);reject(Error(`${method} 超时`));},30000);this.pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});this.process.stdin.write(JSON.stringify({id,method,params})+'\n');});}

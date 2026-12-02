@@ -23,7 +23,7 @@ test('运行中的发送走原生 steer，保留附件和消息标识；空闲�
 test('发送按钮随草稿、附件和等待确认切换，等待中不能重复发送',()=>{
  const classes=new Set(),nodes={send:{setAttribute(k,v){this[k]=v;},classList:{toggle(k,on){on?classes.add(k):classes.delete(k);}}},text:{value:'',addEventListener(){}}};
  const threadRuns=new Map([['thread',{running:true,turnId:'active'}]]),pendingSends=new Map(),sendingThreads=new Set();
- const ctx=vm.createContext({$:id=>nodes[id],selected:'thread',selectedAttachments:[],threadRuns,pendingSends,sendingThreads,stoppingThreads:new Set(),answeringThreads:new Set(),blockingQuestion:false});
+ const ctx=vm.createContext({$:id=>nodes[id],selected:'thread',selectedAttachments:[],threadRuns,pendingSends,sendingThreads,stoppingThreads:new Set(),answeringThreads:new Set(),desktopConnected:true,blockingQuestion:false});
  vm.runInContext(source.slice(source.indexOf('function updateSendButton(){'),source.indexOf('function waitForSend(')),ctx);
  const update=()=>vm.runInContext('updateSendButton()',ctx);
  update();assert.equal(nodes.send.textContent,'■');assert.equal(nodes.send['aria-label'],'停止任务');
